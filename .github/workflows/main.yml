@@ -1,0 +1,172 @@
+name: Bluesky Poster (Batches)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_row:
+        description: "First account row to run"
+        required: true
+        default: "1"
+        type: number
+      end_row:
+        description: "Last account row to run"
+        required: true
+        default: "20"
+        type: number
+      rows_per_batch:
+        description: "How many rows each batch (job) runs, one after another"
+        required: true
+        default: "5"
+        type: number
+      max_parallel:
+        description: "How many batches (jobs) run at the same time"
+        required: true
+        default: "2"
+        type: number
+      delay_seconds:
+        description: "Seconds to wait between rows inside a batch"
+        required: true
+        default: "5"
+        type: number
+      jitter_seconds:
+        description: "START_JITTER_MAX_SECONDS passed to the poster"
+        required: true
+        default: "10"
+        type: number
+      google_sheet_id:
+        description: "Google Sheet ID"
+        required: true
+        default: "1r8PCP2LIH2FhXHnp8uURwx6ltgHaxXoK9jH3EFumhxg"
+        type: string
+
+jobs:
+  plan:
+    name: Plan batches
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.make.outputs.matrix }}
+    steps:
+      - name: Build batch matrix
+        id: make
+        env:
+          START: ${{ inputs.start_row }}
+          END: ${{ inputs.end_row }}
+          SIZE: ${{ inputs.rows_per_batch }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          start, end, size = int(os.environ["START"]), int(os.environ["END"]), int(os.environ["SIZE"])
+          if end < start or size < 1:
+              sys.exit("Invalid input: need end_row >= start_row and rows_per_batch >= 1")
+          batches = []
+          n = 1
+          for s in range(start, end + 1, size):
+              batches.append({"batch": n, "start": s, "end": min(s + size - 1, end)})
+              n += 1
+          if len(batches) > 256:
+              sys.exit(f"{len(batches)} batches exceeds GitHub's 256-job matrix limit; raise rows_per_batch")
+          print(f"{len(batches)} batches:", batches)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": batches}) + "\n")
+          PY
+
+  run:
+    name: Batch ${{ matrix.batch }} (rows ${{ matrix.start }}-${{ matrix.end }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pip packages
+        run: python -m pip install atproto gspread google-auth google-auth-oauthlib google-api-python-client requests python-dotenv pillow grapheme
+
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Create rclone.conf and download files from Mega
+        env:
+          MEGA_USER: ${{ secrets.MEGA_USER }}
+          MEGA_PASS: ${{ secrets.MEGA_PASS }}
+        run: |
+          mkdir -p "$HOME/BlueskyPoster"
+          cd "$HOME/BlueskyPoster"
+          printf '[mega]\ntype = mega\nuser = %s\npass = %s\n' "$MEGA_USER" "$MEGA_PASS" > rclone.conf
+          rclone copy mega:BlueskyPoster . -v --config=rclone.conf
+          for f in bsky_poster.py google_creds.json; do
+            [ -f "$f" ] || { echo "❌ Missing $f in Mega → BlueskyPoster/"; exit 1; }
+          done
+          echo "✅ Files downloaded"
+
+      - name: Auto-install any other packages bsky_poster.py imports
+        run: |
+          cd "$HOME/BlueskyPoster"
+          python - <<'PY'
+          import ast, importlib.util, subprocess, sys
+          tree = ast.parse(open("bsky_poster.py", encoding="utf-8").read())
+          mods = set()
+          for n in ast.walk(tree):
+              if isinstance(n, ast.Import):
+                  mods |= {a.name.split(".")[0] for a in n.names}
+              elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                  mods.add(n.module.split(".")[0])
+          # import name -> pip package name, where they differ
+          pip_name = {
+              "PIL": "pillow", "yaml": "pyyaml", "dotenv": "python-dotenv",
+              "googleapiclient": "google-api-python-client", "google": "google-auth",
+              "bs4": "beautifulsoup4", "cv2": "opencv-python", "dateutil": "python-dateutil",
+              "sklearn": "scikit-learn", "Crypto": "pycryptodome",
+          }
+          missing = []
+          for m in sorted(mods):
+              if m in sys.stdlib_module_names or m == "bsky_poster":
+                  continue
+              try:
+                  found = importlib.util.find_spec(m)
+              except (ImportError, ValueError):
+                  found = None
+              if found is None:
+                  missing.append(pip_name.get(m, m))
+          if missing:
+              print("Installing missing packages:", missing)
+              subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+          else:
+              print("✅ All imports already available")
+          PY
+
+      - name: Run rows ${{ matrix.start }}-${{ matrix.end }} one by one
+        env:
+          GOOGLE_SHEET_ID: ${{ inputs.google_sheet_id }}
+          GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
+          RCLONE_CONFIG_PATH: rclone.conf
+          RCLONE_REMOTE_NAME: mega
+          PYTHONUNBUFFERED: "1"
+          START_JITTER_MAX_SECONDS: ${{ inputs.jitter_seconds }}
+          ONE_SHOT: "1"
+        run: |
+          cd "$HOME/BlueskyPoster"
+          failed=""
+          for row in $(seq ${{ matrix.start }} ${{ matrix.end }}); do
+            echo "::group::🚀 Row $row"
+            if ACCOUNT_ROW="$row" python -u bsky_poster.py --once; then
+              echo "✅ Row $row done"
+            else
+              echo "⚠️ Row $row failed"
+              failed="$failed $row"
+            fi
+            echo "::endgroup::"
+            if [ "$row" -lt ${{ matrix.end }} ]; then
+              sleep ${{ inputs.delay_seconds }}
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::warning::Failed rows in this batch:$failed"
+            exit 1
+          fi
+          echo "🏁 Batch finished"
