@@ -33,6 +33,11 @@ on:
         required: true
         default: "10"
         type: number
+      mega_remotes:
+        description: "Mega remotes in fill order, e.g. mega1,mega2,mega3 (leave empty = auto-detect every mega/mega1/mega2... in RCLONE_CONF)"
+        required: false
+        default: ""
+        type: string
       google_sheet_id:
         description: "Google Sheet ID"
         required: true
@@ -85,24 +90,44 @@ jobs:
           python-version: "3.12"
 
       - name: Install pip packages
-        run: python -m pip install atproto gspread google-auth google-auth-oauthlib google-api-python-client requests python-dotenv pillow grapheme
+        run: python -m pip install atproto gspread google-auth google-auth-oauthlib google-api-python-client requests python-dotenv pillow grapheme beautifulsoup4
 
       - name: Install rclone
         run: curl -fsSL https://rclone.org/install.sh | sudo bash
 
+      # RCLONE_CONF secret = the whole rclone.conf text with ALL remotes:
+      #   [mega1] ... [mega2] ... [mega3] ...   (mega1 is filled first)
       - name: Create rclone.conf and download files from Mega
         env:
-          MEGA_USER: ${{ secrets.MEGA_USER }}
-          MEGA_PASS: ${{ secrets.MEGA_PASS }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "❌ Secret RCLONE_CONF is empty. Add it under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
           mkdir -p "$HOME/BlueskyPoster"
           cd "$HOME/BlueskyPoster"
-          printf '[mega]\ntype = mega\nuser = %s\npass = %s\n' "$MEGA_USER" "$MEGA_PASS" > rclone.conf
-          rclone copy mega:BlueskyPoster . -v --config=rclone.conf
-          for f in bsky_poster.py google_creds.json; do
-            [ -f "$f" ] || { echo "❌ Missing $f in Mega → BlueskyPoster/"; exit 1; }
+          printf '%s\n' "$RCLONE_CONF" > rclone.conf
+
+          echo "Remotes found in rclone.conf:"
+          rclone listremotes --config=rclone.conf
+
+          # bsky_poster.py + google_creds.json live in <remote>:BlueskyPoster —
+          # try each remote in order until both files are found.
+          found=0
+          for r in $(rclone listremotes --config=rclone.conf | tr -d ':'); do
+            echo "Looking for BlueskyPoster/ on $r ..."
+            rclone copy "$r:BlueskyPoster" . --config=rclone.conf -v || true
+            if [ -f bsky_poster.py ] && [ -f google_creds.json ]; then
+              echo "✅ Got bsky_poster.py + google_creds.json from $r"
+              found=1
+              break
+            fi
           done
-          echo "✅ Files downloaded"
+          if [ "$found" != "1" ]; then
+            echo "❌ Missing bsky_poster.py / google_creds.json in <any remote>:BlueskyPoster/"
+            exit 1
+          fi
 
       - name: Auto-install any other packages bsky_poster.py imports
         run: |
@@ -145,7 +170,10 @@ jobs:
           GOOGLE_SHEET_ID: ${{ inputs.google_sheet_id }}
           GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
           RCLONE_CONFIG_PATH: rclone.conf
+          # Base name: the poster auto-detects mega, mega1, mega2 ... in rclone.conf
           RCLONE_REMOTE_NAME: mega
+          # Optional explicit order from the workflow input (empty = auto-detect)
+          RCLONE_REMOTE_NAMES: ${{ inputs.mega_remotes }}
           PYTHONUNBUFFERED: "1"
           START_JITTER_MAX_SECONDS: ${{ inputs.jitter_seconds }}
           ONE_SHOT: "1"
