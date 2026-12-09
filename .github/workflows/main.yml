@@ -19,14 +19,14 @@ on:
         default: "5"
         type: number
       max_parallel:
-        description: "How many batches (jobs) run at the same time"
+        description: "How many batches (jobs) run at the same time (keep 1-2 to avoid Google Sheets quota errors)"
         required: true
-        default: "2"
+        default: "1"
         type: number
       delay_seconds:
         description: "Seconds to wait between rows inside a batch"
         required: true
-        default: "5"
+        default: "20"
         type: number
       jitter_seconds:
         description: "START_JITTER_MAX_SECONDS passed to the poster"
@@ -34,7 +34,7 @@ on:
         default: "10"
         type: number
       mega_remotes:
-        description: "Mega remotes in fill order, e.g. mega1,mega2,mega3 (leave empty = auto-detect every mega/mega1/mega2... in RCLONE_CONF)"
+        description: "Mega remotes in fill order, e.g. mega1,mega2,mega3 (leave empty = mega1..mega6)"
         required: false
         default: ""
         type: string
@@ -97,6 +97,11 @@ jobs:
 
       # RCLONE_CONF secret = the whole rclone.conf text with ALL remotes:
       #   [mega1] ... [mega2] ... [mega3] ...   (mega1 is filled first)
+      #
+      # FIX: the secret is saved to a SEPARATE file (~/rclone_secret.conf) and
+      # used for the download. Any old rclone.conf sitting inside
+      # <remote>:BlueskyPoster/ is excluded, and the secret's config is copied
+      # over rclone.conf again afterwards, so it can never be overwritten.
       - name: Create rclone.conf and download files from Mega
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -105,25 +110,37 @@ jobs:
             echo "❌ Secret RCLONE_CONF is empty. Add it under Settings → Secrets and variables → Actions."
             exit 1
           fi
+          SECRET_CONF="$HOME/rclone_secret.conf"
+          printf '%s\n' "$RCLONE_CONF" > "$SECRET_CONF"
+          chmod 600 "$SECRET_CONF"
+
           mkdir -p "$HOME/BlueskyPoster"
           cd "$HOME/BlueskyPoster"
-          printf '%s\n' "$RCLONE_CONF" > rclone.conf
+          cp "$SECRET_CONF" rclone.conf
 
-          echo "Remotes found in rclone.conf:"
-          rclone listremotes --config=rclone.conf
+          echo "Remotes found in the RCLONE_CONF secret:"
+          rclone listremotes --config="$SECRET_CONF"
 
           # bsky_poster.py + google_creds.json live in <remote>:BlueskyPoster —
           # try each remote in order until both files are found.
           found=0
-          for r in $(rclone listremotes --config=rclone.conf | tr -d ':'); do
+          for r in $(rclone listremotes --config="$SECRET_CONF" | tr -d ':'); do
             echo "Looking for BlueskyPoster/ on $r ..."
-            rclone copy "$r:BlueskyPoster" . --config=rclone.conf -v || true
+            rclone copy "$r:BlueskyPoster" . --config="$SECRET_CONF" \
+              --exclude "rclone.conf" -v || true
             if [ -f bsky_poster.py ] && [ -f google_creds.json ]; then
               echo "✅ Got bsky_poster.py + google_creds.json from $r"
               found=1
               break
             fi
           done
+
+          # Always restore the config from the secret (safety net)
+          cp "$SECRET_CONF" rclone.conf
+
+          echo "Final remotes the poster will see:"
+          rclone listremotes --config=rclone.conf
+
           if [ "$found" != "1" ]; then
             echo "❌ Missing bsky_poster.py / google_creds.json in <any remote>:BlueskyPoster/"
             exit 1
@@ -169,16 +186,23 @@ jobs:
         env:
           GOOGLE_SHEET_ID: ${{ inputs.google_sheet_id }}
           GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
+          # Overridden with an absolute path in the run script below
           RCLONE_CONFIG_PATH: rclone.conf
           # Base name: the poster auto-detects mega, mega1, mega2 ... in rclone.conf
           RCLONE_REMOTE_NAME: mega
-          # Optional explicit order from the workflow input (empty = auto-detect)
-          RCLONE_REMOTE_NAMES: ${{ inputs.mega_remotes }}
+          # Explicit order (FIX): workflow input, or mega1..mega6 if left empty
+          RCLONE_REMOTE_NAMES: ${{ inputs.mega_remotes || 'mega1,mega2,mega3,mega4,mega5,mega6' }}
           PYTHONUNBUFFERED: "1"
           START_JITTER_MAX_SECONDS: ${{ inputs.jitter_seconds }}
           ONE_SHOT: "1"
         run: |
           cd "$HOME/BlueskyPoster"
+          # Use the secret's config file (absolute path), never a file from Mega
+          export RCLONE_CONFIG_PATH="$HOME/BlueskyPoster/rclone.conf"
+
+          echo "Poster will use remotes: $RCLONE_REMOTE_NAMES"
+          rclone listremotes --config="$RCLONE_CONFIG_PATH"
+
           failed=""
           for row in $(seq ${{ matrix.start }} ${{ matrix.end }}); do
             echo "::group::🚀 Row $row"
